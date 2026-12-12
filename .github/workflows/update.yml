@@ -18,12 +18,16 @@ concurrency:
 
 jobs:
   update-and-deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
       - uses: actions/setup-python@v5
         with:
@@ -33,28 +37,74 @@ jobs:
         run: python scripts/update_sismos.py
 
       - name: Guardar cambios en el repositorio
-        id: commit
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/
-          if git diff --cached --quiet; then
-            echo "Sin cambios"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+          if ! git diff --cached --quiet; then
             git commit -m "Actualizar catálogo sísmico IGP [skip ci]"
-            # another push may have landed meanwhile: replay this commit on top and retry
-            for i in 1 2 3; do git pull --rebase origin main && git push && break; sleep 5; done
           fi
+          # Never publish a snapshot that failed to reach main.
+          git push origin HEAD:main
 
-      # Publish only when data changed or the run was not a scheduled one
-      - if: steps.commit.outputs.changed == 'true' || github.event_name != 'schedule'
+      - name: Comprobar catálogo publicado
+        id: parity
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python - <<'PY'
+          import json
+          with open("data/sismos.json", encoding="utf-8") as file:
+              catalog = json.load(file)
+          if not isinstance(catalog.get("events"), list) or not catalog["events"]:
+              raise SystemExit("Catálogo local vacío o inválido")
+          PY
+          publish=true
+          if [[ "$EVENT_NAME" == schedule ]] &&
+             curl --fail --silent --show-error --max-time 25 \
+               -H 'Cache-Control: no-cache' \
+               "https://kevinalexandr19.github.io/sismos-peru/data/sismos.json?check=$(date +%s%N)" \
+               -o "$RUNNER_TEMP/sismos-live.json" &&
+             cmp -s data/sismos.json "$RUNNER_TEMP/sismos-live.json"; then
+            publish=false
+            echo "El catálogo publicado ya coincide con main."
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - if: steps.parity.outputs.publish == 'true'
         uses: actions/configure-pages@v5
-      - if: steps.commit.outputs.changed == 'true' || github.event_name != 'schedule'
+      - if: steps.parity.outputs.publish == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: .
-      - if: steps.commit.outputs.changed == 'true' || github.event_name != 'schedule'
+      - if: steps.parity.outputs.publish == 'true'
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+        with:
+          timeout: 300000
+      - if: steps.deployment.outcome == 'failure'
+        name: Esperar antes de reintentar Pages
+        run: sleep 30
+      - if: steps.deployment.outcome == 'failure'
+        id: deployment_retry
+        uses: actions/deploy-pages@v4
+        with:
+          timeout: 300000
+
+      - name: Verificar catálogo en el sitio público
+        if: steps.parity.outputs.publish == 'true'
+        run: |
+          for attempt in {1..8}; do
+            if curl --fail --silent --show-error --max-time 20 \
+                 -H 'Cache-Control: no-cache' \
+                 "https://kevinalexandr19.github.io/sismos-peru/data/sismos.json?check=$(date +%s%N)" \
+                 -o "$RUNNER_TEMP/sismos-live.json" &&
+               cmp -s data/sismos.json "$RUNNER_TEMP/sismos-live.json"; then
+              echo "Catálogo público verificado."
+              exit 0
+            fi
+            if (( attempt < 8 )); then sleep 15; fi
+          done
+          echo "::error::El catálogo publicado no coincide con main después del despliegue."
+          exit 1
